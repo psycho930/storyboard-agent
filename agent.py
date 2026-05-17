@@ -81,89 +81,126 @@ def generate_prompts(state: StoryboardState) -> StoryboardState:
         print(f"  分镜{scene['index']}: {prompt[:50]}...")
     return {**state, "prompts": prompts}
 
-# ===== Node 3: 调用ComfyUI生图 =====
+# ===== Node 3: 调用ComfyUI生图（含重试机制） =====
 def generate_images(state: StoryboardState) -> StoryboardState:
     print("🖼️  正在生成图片...")
     image_paths = []
+    MAX_RETRIES = 3
+    TIMEOUT = 60  # 单张图片最长等待秒数
 
     for i, prompt in enumerate(state["prompts"]):
-        print(f"  生成分镜{i+1}...")
-        workflow = {
-            "3": {
-                "inputs": {
-                    "seed": int(time.time()) + i,
-                    "steps": 20,
-                    "cfg": 7,
-                    "sampler_name": "euler",
-                    "scheduler": "normal",
-                    "denoise": 1,
-                    "model": ["4", 0],
-                    "positive": ["6", 0],
-                    "negative": ["7", 0],
-                    "latent_image": ["5", 0]
-                },
-                "class_type": "KSampler"
-            },
-            "4": {
-                "inputs": {"ckpt_name": CHECKPOINT},
-                "class_type": "CheckpointLoaderSimple"
-            },
-            "5": {
-                "inputs": {"width": 512, "height": 768, "batch_size": 1},
-                "class_type": "EmptyLatentImage"
-            },
-            "6": {
-                "inputs": {"text": prompt, "clip": ["4", 1]},
-                "class_type": "CLIPTextEncode"
-            },
-            "7": {
-                "inputs": {
-                    "text": "nsfw, lowres, bad anatomy, bad hands, text, error, blurry",
-                    "clip": ["4", 1]
-                },
-                "class_type": "CLIPTextEncode"
-            },
-            "8": {
-                "inputs": {"samples": ["3", 0], "vae": ["4", 2]},
-                "class_type": "VAEDecode"
-            },
-            "9": {
-                "inputs": {
-                    "filename_prefix": f"storyboard_{i+1}",
-                    "images": ["8", 0]
-                },
-                "class_type": "SaveImage"
-            }
-        }
+        success = False
+        for attempt in range(1, MAX_RETRIES + 1):
+            try:
+                print(f"  生成分镜{i+1}（第{attempt}次尝试）...")
+                workflow = {
+                    "3": {
+                        "inputs": {
+                            "seed": int(time.time()) + i,
+                            "steps": 20,
+                            "cfg": 7,
+                            "sampler_name": "euler",
+                            "scheduler": "normal",
+                            "denoise": 1,
+                            "model": ["4", 0],
+                            "positive": ["6", 0],
+                            "negative": ["7", 0],
+                            "latent_image": ["5", 0]
+                        },
+                        "class_type": "KSampler"
+                    },
+                    "4": {
+                        "inputs": {"ckpt_name": CHECKPOINT},
+                        "class_type": "CheckpointLoaderSimple"
+                    },
+                    "5": {
+                        "inputs": {"width": 512, "height": 768, "batch_size": 1},
+                        "class_type": "EmptyLatentImage"
+                    },
+                    "6": {
+                        "inputs": {"text": prompt, "clip": ["4", 1]},
+                        "class_type": "CLIPTextEncode"
+                    },
+                    "7": {
+                        "inputs": {
+                            "text": "nsfw, lowres, bad anatomy, bad hands, text, error, blurry",
+                            "clip": ["4", 1]
+                        },
+                        "class_type": "CLIPTextEncode"
+                    },
+                    "8": {
+                        "inputs": {"samples": ["3", 0], "vae": ["4", 2]},
+                        "class_type": "VAEDecode"
+                    },
+                    "9": {
+                        "inputs": {
+                            "filename_prefix": f"storyboard_{i+1}",
+                            "images": ["8", 0]
+                        },
+                        "class_type": "SaveImage"
+                    }
+                }
 
-        # 提交任务
-        data = json.dumps({"prompt": workflow}).encode("utf-8")
-        req = urllib.request.Request(f"{COMFYUI_URL}/prompt", data=data,
-                                     headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req) as resp:
-            result = json.loads(resp.read())
-        prompt_id = result["prompt_id"]
+                # 提交任务
+                data = json.dumps({"prompt": workflow}).encode("utf-8")
+                req = urllib.request.Request(
+                    f"{COMFYUI_URL}/prompt", data=data,
+                    headers={"Content-Type": "application/json"}
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    result = json.loads(resp.read())
+                prompt_id = result["prompt_id"]
 
-        # 等待完成
-        while True:
-            time.sleep(2)
-            with urllib.request.urlopen(f"{COMFYUI_URL}/history/{prompt_id}") as resp:
-                history = json.loads(resp.read())
-            if prompt_id in history:
-                outputs = history[prompt_id]["outputs"]
-                for node_id, node_output in outputs.items():
-                    if "images" in node_output:
-                        img_info = node_output["images"][0]
-                        img_path = os.path.join(OUTPUT_DIR, img_info["filename"])
-                        # 下载图片
-                        img_url = f"{COMFYUI_URL}/view?filename={urllib.parse.quote(img_info['filename'])}&subfolder={img_info.get('subfolder','')}&type=output"
-                        urllib.request.urlretrieve(img_url, img_path)
-                        image_paths.append(img_path)
-                        print(f"  ✅ 分镜{i+1} 图片已保存: {img_path}")
+                # 等待完成，最长等TIMEOUT秒
+                elapsed = 0
+                while elapsed < TIMEOUT:
+                    time.sleep(2)
+                    elapsed += 2
+                    with urllib.request.urlopen(
+                        f"{COMFYUI_URL}/history/{prompt_id}", timeout=10
+                    ) as resp:
+                        history = json.loads(resp.read())
+
+                    if prompt_id not in history:
+                        continue
+
+                    outputs = history[prompt_id]["outputs"]
+                    found = False
+                    for node_id, node_output in outputs.items():
+                        if "images" in node_output:
+                            img_info = node_output["images"][0]
+                            img_path = os.path.join(OUTPUT_DIR, img_info["filename"])
+                            img_url = (
+                                f"{COMFYUI_URL}/view"
+                                f"?filename={urllib.parse.quote(img_info['filename'])}"
+                                f"&subfolder={img_info.get('subfolder', '')}"
+                                f"&type=output"
+                            )
+                            urllib.request.urlretrieve(img_url, img_path)
+                            image_paths.append(img_path)
+                            print(f"  ✅ 分镜{i+1} 图片已保存: {img_path}")
+                            found = True
+                            success = True
+                            break
+                    if found:
+                        break
+
+                if not success and elapsed >= TIMEOUT:
+                    raise TimeoutError(f"分镜{i+1}生成超时（>{TIMEOUT}s）")
+
+            except Exception as e:
+                print(f"  ⚠️  分镜{i+1} 第{attempt}次失败: {e}")
+                if attempt < MAX_RETRIES:
+                    print(f"  🔄 等待3秒后重试...")
+                    time.sleep(3)
+                else:
+                    print(f"  ❌ 分镜{i+1} 重试{MAX_RETRIES}次后仍失败，跳过")
+                    image_paths.append("生成失败")
+
+            if success:
                 break
 
     return {**state, "image_paths": image_paths}
-
 # ===== Node 4: 汇总输出分镜文档 =====
 def export_document(state: StoryboardState) -> StoryboardState:
     print("📄 正在生成分镜文档...")
